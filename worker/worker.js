@@ -258,14 +258,19 @@ async function isCloudflareTarget(host) {
 
 async function openStream(host, port, env) {
   const landing = parseProxyIp(env.PROXYIP);
-  // A landing host pinned to one port (e.g. 443) can only serve targets
-  // on that same port; with no pinned port it is contacted on the
-  // target port.
-  const landingAttempt = landing && (landing.port === null || landing.port === port)
+  const directAttempt = { hostname: host, port };
+  const cloudflareTarget = landing ? await isCloudflareTarget(host) : false;
+  // v3: a landing pinned to a Cloudflare alternate HTTPS port (e.g.
+  // 2083) can serve a 443 target: the edge routes by SNI, so the
+  // landing port need not equal the target port for Cloudflare-fronted
+  // (or undetermined) targets. For clearly non-Cloudflare targets the
+  // landing is only a same-port fallback, since relaying e.g. plain
+  // HTTP/80 into a TLS alternate port cannot work.
+  const landingUsable = landing && (cloudflareTarget !== false
+    || landing.port === null || landing.port === port);
+  const landingAttempt = landingUsable
     ? { hostname: landing.hostname, port: landing.port ?? port }
     : null;
-  const directAttempt = { hostname: host, port };
-  const cloudflareTarget = landingAttempt ? await isCloudflareTarget(host) : false;
   // Cloudflare-fronted (or undetermined): landing first, direct only as
   // connect-failure fallback. Clearly not Cloudflare: direct first,
   // landing only as connect-failure fallback.
