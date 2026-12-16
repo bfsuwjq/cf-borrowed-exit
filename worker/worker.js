@@ -1,40 +1,71 @@
-// CF Borrowed-Exit Pack - minimal Worker
+// CF Borrowed-Exit Pack - minimal Worker (v2, local only, NOT deployed)
 //
 // Accept a VLESS-style WebSocket connection, check the UUID, and relay
 // the TCP stream to the requested target. When a PROXYIP landing host
-// is configured it is tried FIRST (that landing exit is the whole point
-// of this pack, e.g. for Cloudflare-fronted targets the Worker cannot
-// reach directly); a direct connection is only the fallback if the
-// landing host cannot be connected to.
+// is configured it is tried FIRST for Cloudflare-fronted targets (that
+// landing exit is the whole point of this pack); non-Cloudflare
+// targets go direct first, with the landing host as connect-failure
+// fallback. See v1 header notes in ../fixed/worker/worker.js for the
+// early-data / split-header / landing-priority design, all preserved.
 //
-// Bindings / environment variables (set ONCE before the single deploy):
+// Bindings / environment variables (set ONCE before a single deploy):
 //   UUID     - reader-generated UUID v4
 //   PROXYIP  - landing-pool hostname or one pinned landing IP,
 //              optionally with an explicit port, e.g. "203.0.113.10:443"
 //              (placeholder only; no real value appears in this file)
 //
-// Fixes over the original skeleton:
-//   1. WebSocket early data: clients using ?ed=2048 send the first
-//      bytes (VLESS header + start of payload) base64url-encoded in the
-//      Sec-WebSocket-Protocol header instead of a first message. That
-//      header is now decoded and processed as the first chunk.
-//   2. Frame race: message handling is serialised through a promise
-//      chain, so frames arriving while the outbound connection is
-//      still opening are queued in order instead of being dropped.
-//      A header split across chunks is accumulated until complete.
-//   3. Landing priority: a Cloudflare-fronted target is forced through
-//      PROXYIP first (detected via DNS-over-HTTPS: its A/AAAA records
-//      fall in Cloudflare ranges), instead of trying direct first and
-//      only falling back on failure - a direct socket to a Cloudflare
-//      address often "opens" and then silently returns nothing, so the
-//      old fallback never triggered. Non-Cloudflare targets go direct
-//      first (the landing host only forwards Cloudflare SNI), with the
-//      landing host as connect-failure fallback. When detection is
-//      inconclusive, the landing host is tried first.
+// v2 fixes over v1 (diagnosis: ../DIAGNOSIS-v2.md):
+//   1. ROOT CAUSE - WebSocket binaryType. For Workers compatibility
+//      dates on/after 2026-03-17, binary WebSocket frames are
+//      delivered to the message event as Blob by default, not
+//      ArrayBuffer (Cloudflare changelog 2026-04-21). v1 converted
+//      event.data with `new Uint8Array(data)`, which for a Blob is a
+//      zero-length array, and then silently dropped the empty chunk.
+//      So only the early-data bytes (VLESS header + first payload,
+//      e.g. TLS ClientHello or a whole plain-HTTP request) ever
+//      reached the remote; every later frame (TLS Finished, GET, ...)
+//      was dropped, and removing early data dropped the header too.
+//      Fix, defence in depth: set server.binaryType = 'arraybuffer'
+//      BEFORE accept(), AND decode Blob frames asynchronously if any
+//      still arrive, AND fail loudly (1011) on unknown frame types
+//      instead of silently dropping them.
+//   2. Relay writes are no longer awaited. v1 serialised inbound
+//      chunks through a promise chain and awaited writer.write() for
+//      the first payload and every later chunk, so one slow/pending
+//      socket write blocked every later frame behind it at the
+//      Worker level. v2 hands each chunk to writer.write() in arrival
+//      order without awaiting it; the WritableStream's own internal
+//      queue preserves order. Write rejections close the connection
+//      cleanly (1011). Pending bytes are capped so a stuck remote
+//      cannot grow memory without bound (see MAX_PENDING_BYTES).
+//   3. closeAll() no longer awaits writer.close() before
+//      remote.close(): a writer.close() queued behind a pending write
+//      could hang and the socket would never be closed. Both are now
+//      fired independently.
+//   4. Outbound sockets use { allowHalfOpen: true } (Cloudflare's own
+//      TCP-proxy example does this): a remote EOF no longer makes the
+//      runtime auto-close the writable side under pending writes; the
+//      remote->client pipe ending still triggers closeAll(), so
+//      nothing hangs open.
+//   Deliberately NOT adopted: edgetunnel-style retry-via-proxyIP when
+//   the first connection closes with no incoming data. The observed
+//   failure had incoming data (ServerHello), so that retry would not
+//   have triggered; and with landing-first routing a retry would go
+//   direct to a Cloudflare address (blocked from Workers) or repeat
+//   the same landing. Replaying would also require buffering frames
+//   already handed to the first socket. See DIAGNOSIS-v2.md.
 
 import { connect } from 'cloudflare:sockets';
 
 const PLACEHOLDER_UUID = '00000000-0000-4000-8000-000000000000';
+// Bound on bytes handed to the socket writer but not yet settled, and
+// on inbound bytes queued while the outbound connection opens. Above
+// this the connection is closed rather than buffering without limit:
+// the WebSocket API offers no inbound pause/backpressure signal, so
+// an unbounded fire-and-forget queue is the only alternative.
+const MAX_PENDING_BYTES = 8 * 1024 * 1024;
+// A VLESS header is tiny; cap split-header accumulation.
+const MAX_HEADER_BYTES = 64 * 1024;
 
 function uuidToBytes(uuid) {
   const hex = uuid.replace(/-/g, '');
@@ -248,7 +279,9 @@ async function openStream(host, port, env) {
   let lastError = null;
   for (const attempt of attempts) {
     try {
-      const socket = connect(attempt);
+      // allowHalfOpen: keep the writable side under our control on
+      // remote EOF; closeAll() on pipe end still tears everything down.
+      const socket = connect(attempt, { allowHalfOpen: true });
       await socket.opened;
       return socket;
     } catch (err) {
@@ -258,11 +291,35 @@ async function openStream(host, port, env) {
   throw lastError || new Error('no outbound attempt available');
 }
 
-function toBytes(data) {
+// Synchronous conversion for the types that carry bytes directly.
+// Returns null for anything else (Blob is handled async below).
+// NOTE: never fall through to `new Uint8Array(data)` for unknown
+// objects - for a Blob that silently yields a zero-length array,
+// which is exactly how v1 dropped every post-early-data frame.
+function toBytesSync(data) {
   if (data instanceof Uint8Array) return data;
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
   if (typeof data === 'string') return new TextEncoder().encode(data);
-  return new Uint8Array(data);
+  return null;
+}
+
+function isBlobLike(data) {
+  return data !== null
+    && typeof data === 'object'
+    && typeof data.arrayBuffer === 'function'
+    && typeof data.size === 'number';
+}
+
+// Convert one inbound WebSocket message to bytes. Throws on unknown
+// types so the caller closes loudly instead of dropping silently.
+async function messageToBytes(data) {
+  const sync = toBytesSync(data);
+  if (sync) return sync;
+  if (isBlobLike(data)) return new Uint8Array(await data.arrayBuffer());
+  throw new Error('unsupported websocket message type');
 }
 
 export default {
@@ -278,6 +335,10 @@ export default {
 
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
+    // ROOT-CAUSE FIX: binary frames must arrive as ArrayBuffer, not
+    // Blob. Must be assigned before accept() to take effect for the
+    // first frames; Blob decoding below covers any that still arrive.
+    try { server.binaryType = 'arraybuffer'; } catch {}
     server.accept();
 
     let remote = null;
@@ -285,21 +346,52 @@ export default {
     let established = false;
     let headerBuffer = new Uint8Array(0);
     let closed = false;
+    let pendingWriteBytes = 0;
+    let queuedInboundBytes = 0;
 
     const closeAll = (code, reason) => {
       if (closed) return;
       closed = true;
       try { server.close(code, reason); } catch {}
-      (async () => {
-        try { await writer?.close(); } catch {}
-        try { await remote?.close(); } catch {}
-      })();
+      // Fire independently: writer.close() queues behind pending
+      // writes and may never settle; remote.close() must not wait
+      // behind it (v1 awaited them in sequence).
+      try { writer?.close().catch(() => {}); } catch {}
+      try { remote?.close().catch(() => {}); } catch {}
+    };
+
+    // Hand a chunk to the socket WITHOUT awaiting the write. Calls
+    // happen in arrival order (see enqueue chain) and the
+    // WritableStream queues internally in that order, so a pending
+    // first write can no longer block later frames at this layer.
+    const sendToRemote = (chunk) => {
+      if (closed || !chunk.length) return;
+      pendingWriteBytes += chunk.length;
+      if (pendingWriteBytes > MAX_PENDING_BYTES) {
+        closeAll(1011, 'relay backpressure limit');
+        return;
+      }
+      let writePromise;
+      try {
+        writePromise = writer.write(chunk);
+      } catch {
+        closeAll(1011, 'relay write error');
+        return;
+      }
+      Promise.resolve(writePromise).then(
+        () => { pendingWriteBytes -= chunk.length; },
+        () => closeAll(1011, 'relay write error'),
+      );
     };
 
     const handleChunk = async (chunk) => {
       if (closed || !chunk.length) return;
       if (!established) {
         headerBuffer = concatBytes(headerBuffer, chunk);
+        if (headerBuffer.length > MAX_HEADER_BYTES) {
+          closeAll(1008, 'header too large');
+          return;
+        }
         const parsed = parseHeader(headerBuffer, uuidBytes);
         if (parsed === 'incomplete') return; // wait for the rest
         if (!parsed) {
@@ -308,40 +400,87 @@ export default {
         }
         headerBuffer = new Uint8Array(0);
         remote = await openStream(parsed.host, parsed.port, env);
+        if (closed) {
+          try { remote.close().catch(() => {}); } catch {}
+          return;
+        }
         writer = remote.writable.getWriter();
         established = true;
         // VLESS-style response header: version + 0x00 addon length.
+        // Sent immediately (as in v1, which demonstrably completed
+        // TLS handshakes and plain-HTTP exchanges); edgetunnel instead
+        // prepends it to the first remote chunk - equivalent on the
+        // wire for a stream client, kept unchanged to minimise delta.
         server.send(new Uint8Array([parsed.version, 0]));
-        // Pipe target -> client without blocking the write queue.
+        // Pipe target -> client without blocking the write path.
+        // The async write gives pipeTo backpressure when the client
+        // socket's bufferedAmount is large; readyState/closed checks
+        // stop the pipe instead of sending into a dead socket.
         remote.readable
           .pipeTo(new WritableStream({
-            write(responseChunk) {
-              if (!closed) server.send(toBytes(responseChunk));
+            async write(responseChunk) {
+              if (closed || (server.readyState !== undefined && server.readyState !== 1)) {
+                throw new Error('client socket not open');
+              }
+              server.send(toBytesSync(responseChunk) ?? new Uint8Array(0));
+              while (!closed
+                && typeof server.bufferedAmount === 'number'
+                && server.bufferedAmount > MAX_PENDING_BYTES) {
+                await new Promise((resolve) => setTimeout(resolve, 10));
+              }
             },
           }))
           .then(() => closeAll(1000, 'remote closed'))
           .catch(() => closeAll(1011, 'relay error'));
-        if (parsed.payload.length) await writer.write(parsed.payload);
+        if (parsed.payload.length) sendToRemote(parsed.payload);
       } else {
-        await writer.write(chunk);
+        sendToRemote(chunk);
       }
     };
 
-    // Serialise every inbound chunk through one chain. Early data is
-    // enqueued first, then each WebSocket message in arrival order, so
-    // nothing is dropped while the outbound connection is opening.
+    // Serialise inbound messages through one chain ONLY for ordering
+    // of conversion + header parsing + connection establishment.
+    // Once established, handleChunk returns as soon as the chunk is
+    // handed to writer.write() (not awaited), so established-stream
+    // frames are never blocked behind a pending socket write.
+    // Early data is enqueued first, then each message in order.
     let chain = Promise.resolve();
-    const enqueue = (chunk) => {
+    const enqueueBytes = (chunk) => {
+      queuedInboundBytes += chunk.length;
+      if (queuedInboundBytes > MAX_PENDING_BYTES) {
+        closeAll(1011, 'inbound queue limit');
+        return;
+      }
       chain = chain
         .then(() => handleChunk(chunk))
+        .catch(() => closeAll(1011, 'relay error'))
+        .finally(() => { queuedInboundBytes -= chunk.length; });
+    };
+    const enqueueMessage = (data) => {
+      // Convert inside the chain so Blob decoding cannot reorder
+      // frames relative to neighbours.
+      chain = chain
+        .then(async () => {
+          const chunk = await messageToBytes(data);
+          queuedInboundBytes += chunk.length;
+          if (queuedInboundBytes > MAX_PENDING_BYTES) {
+            closeAll(1011, 'inbound queue limit');
+            return;
+          }
+          try {
+            await handleChunk(chunk);
+          } finally {
+            queuedInboundBytes -= chunk.length;
+          }
+        })
         .catch(() => closeAll(1011, 'relay error'));
     };
 
     const earlyData = decodeEarlyData(request.headers.get('sec-websocket-protocol'));
-    if (earlyData) enqueue(earlyData);
+    if (earlyData) enqueueBytes(earlyData);
 
     server.addEventListener('message', (event) => {
-      enqueue(toBytes(event.data));
+      enqueueMessage(event.data);
     });
     server.addEventListener('close', () => closeAll(1000, 'client closed'));
     server.addEventListener('error', () => closeAll(1011, 'websocket error'));
